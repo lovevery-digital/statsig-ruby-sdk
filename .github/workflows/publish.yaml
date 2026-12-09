@@ -1,0 +1,78 @@
+# Builds the gem from a release tag and pushes it to GitHub Packages.
+#
+# This does not use the organization's internal reusable workflows and secrets, which a
+# public repository cannot call or read. Instead a person creates a GitHub Release tagged
+# vX.Y.Z, and this workflow pushes with the repository's own GITHUB_TOKEN.
+name: Publish gem
+
+on:
+  release:
+    types:
+      - released
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, for example v2.9.7
+        required: true
+        type: string
+      dry-run:
+        description: Build and verify the gem without pushing it
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      DRY_RUN: ${{ inputs.dry-run || 'false' }}
+      GEM_HOST: https://rubygems.pkg.github.com/lovevery-digital
+    steps:
+      - name: Read the version from the tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$TAG' does not look like vX.Y.Z" >&2
+            exit 1
+          fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+        # Reads the Ruby version from .ruby-version
+      - name: Build the gem
+        run: BUNDLE_VERSION="$VERSION" gem build statsig.gemspec
+      - name: Verify the gem
+        run: |
+          ruby -rrubygems/package -e '
+            spec = Gem::Package.new("statsig-#{ENV.fetch("VERSION")}.gem").spec
+            abort "name is #{spec.name}, expected statsig" unless spec.name == "statsig"
+            abort "version is #{spec.version}, expected #{ENV.fetch("VERSION")}" unless spec.version.to_s == ENV.fetch("VERSION")
+            host = spec.metadata["allowed_push_host"]
+            abort "allowed_push_host is #{host.inspect}, expected #{ENV.fetch("GEM_HOST")}" unless host == ENV.fetch("GEM_HOST")
+            puts "Verified #{spec.name} #{spec.version}, pushes only to #{host}"
+          '
+      - name: Push the gem
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: would push statsig-$VERSION.gem to $GEM_HOST"
+            exit 0
+          fi
+          mkdir -p ~/.gem
+          (umask 077; printf -- '---\n:github: Bearer %s\n' "$GITHUB_TOKEN" > ~/.gem/credentials)
+          chmod 0600 ~/.gem/credentials
+          gem push --key github --host "$GEM_HOST" "statsig-$VERSION.gem"

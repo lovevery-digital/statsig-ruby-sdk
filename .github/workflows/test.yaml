@@ -1,0 +1,53 @@
+name: Run tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+        with:
+          # Reads the Ruby version from .ruby-version
+          bundler-cache: true
+      - name: Check dependency versions
+        run: |
+          bundle exec ruby -e '
+            require "http"
+            require "connection_pool"
+            abort "http #{HTTP::VERSION}, expected 6.0.4" unless HTTP::VERSION == "6.0.4"
+            abort "connection_pool #{ConnectionPool::VERSION}, expected 3.x" unless ConnectionPool::VERSION.start_with?("3.")
+            puts "http #{HTTP::VERSION}, connection_pool #{ConnectionPool::VERSION}"
+          '
+      - name: Run tests
+        shell: bash
+        run: |
+          # CountryLookupTest#test_lookup always errors in CI: it needs the test_api_key
+          # env var and live network. Upstream has the same single error, so we expect
+          # exactly 1 error and 0 failures. Rake exits non-zero because of that error,
+          # so its exit status is ignored here and the summary line is checked instead.
+          bundle exec rake test 2>&1 | tee test.log || true
+          # The expected test count is hardcoded here; update it when tests are added or removed.
+          grep -E '^217 tests, [0-9]+ assertions, 0 failures, 1 errors, ' test.log || {
+            echo "Unexpected test summary, see test.log above" >&2
+            exit 1
+          }
+          # The single error must be that test, not some other one.
+          grep -q 'CountryLookupTest#test_lookup' test.log || {
+            echo "The single error is not CountryLookupTest#test_lookup, see test.log above" >&2
+            exit 1
+          }
